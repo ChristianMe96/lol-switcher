@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;">
+  <meta name="color-scheme" content="dark light">
+  <title>LoL Switcher</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+
+    <!-- Titelleiste (Drag-Region) -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false" data-tauri-drag-region>
+          <path d="M12 2.5 20.5 7v10L12 21.5 3.5 17V7Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" data-tauri-drag-region/>
+          <path d="M12 7.5 16 12l-4 4.5L8 12Z" fill="currentColor" data-tauri-drag-region/>
+        </svg>
+        <h1 class="brand-title" data-tauri-drag-region>LoL Switcher</h1>
+      </div>
+      <div class="titlebar-actions">
+        <button class="icon-btn" id="btn-add" type="button" aria-label="Account hinzufügen (Strg+N)" title="Account hinzufügen · Strg+N">
+          <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-settings" type="button" aria-label="Einstellungen" title="Einstellungen">
+          <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+            <circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M10 2.6v2M10 15.4v2M2.6 10h2M15.4 10h2M4.8 4.8l1.4 1.4M13.8 13.8l1.4 1.4M4.8 15.2l1.4-1.4M13.8 6.2l1.4-1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Suche / Filter -->
+    <div class="search">
+      <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+        <circle cx="9" cy="9" r="5.2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        <path d="m13 13 3.6 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <input
+        id="search"
+        class="search-input"
+        type="text"
+        role="combobox"
+        aria-label="Accounts filtern"
+        aria-controls="list"
+        aria-expanded="true"
+        aria-autocomplete="list"
+        placeholder="Account suchen…"
+        autocomplete="off"
+        spellcheck="false">
+      <kbd class="search-kbd" id="search-kbd" aria-hidden="true">/</kbd>
+      <button class="search-clear" id="search-clear" type="button" aria-label="Filter löschen" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m6 6 8 8M14 6l-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
+    <!-- Liste -->
+    <main class="content">
+      <ul id="list" class="list" role="listbox" aria-label="Accounts" tabindex="-1"></ul>
+
+      <div id="empty" class="empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 64 64" focusable="false">
+            <path d="M32 6 54 18v28L32 58 10 46V18Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" opacity=".55"/>
+            <path d="M32 20 42 32 32 44 22 32Z" fill="currentColor" opacity=".8"/>
+          </svg>
+        </div>
+        <h2 class="empty-title">Noch keine Accounts</h2>
+        <p class="empty-text">Leg deinen ersten Account an – danach wechselst du mit einem Klick oder einer Taste.</p>
+        <button class="btn btn-primary" id="empty-add" type="button">Account hinzufügen</button>
+      </div>
+
+      <div id="no-match" class="empty empty-small" hidden>
+        <p class="empty-text">Kein Account passt zu <strong id="no-match-term"></strong>.</p>
+      </div>
+    </main>
+
+    <footer class="footer" aria-hidden="true">
+      <span><kbd>↑</kbd><kbd>↓</kbd> wählen</span>
+      <span><kbd>↵</kbd> wechseln</span>
+      <span><kbd>1</kbd>–<kbd>9</kbd> direkt</span>
+      <span><kbd>Esc</kbd> schließen</span>
+    </footer>
+
+    <!-- Sheet: Account hinzufügen / bearbeiten -->
+    <div class="sheet" id="sheet-account" role="dialog" aria-modal="true" aria-labelledby="account-title" hidden>
+      <div class="sheet-backdrop" data-close></div>
+      <form class="sheet-panel" id="account-form" novalidate>
+        <div class="sheet-head">
+          <h2 class="sheet-title" id="account-title">Account hinzufügen</h2>
+          <button class="icon-btn" type="button" data-close aria-label="Schließen (Esc)">
+            <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m6 6 8 8M14 6l-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+
+        <div class="field">
+          <label for="f-label">Bezeichnung</label>
+          <input id="f-label" name="label" type="text" placeholder="z. B. Main, Smurf, ARAM" autocomplete="off" spellcheck="false" required maxlength="40">
+        </div>
+        <div class="field">
+          <label for="f-username">Riot-Benutzername</label>
+          <input id="f-username" name="username" type="text" placeholder="Login-Name (nicht Riot ID)" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="f-password">Passwort</label>
+          <div class="input-wrap">
+            <input id="f-password" name="password" type="password" placeholder="••••••••" autocomplete="off">
+            <button class="icon-btn icon-btn-inset" id="btn-eye" type="button" aria-label="Passwort anzeigen" aria-pressed="false">
+              <svg class="eye-on" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                <path d="M2 10s3-5.5 8-5.5S18 10 18 10s-3 5.5-8 5.5S2 10 2 10Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                <circle cx="10" cy="10" r="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+              <svg class="eye-off" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                <path d="M3 3l14 14M8.3 8.4A2.4 2.4 0 0 0 11.6 11.7M6.2 6.3C3.6 7.8 2 10 2 10s3 5.5 8 5.5c1.4 0 2.6-.4 3.7-1M8.8 4.7c.4 0 .8-.1 1.2-.1 5 0 8 5.4 8 5.4s-.8 1.5-2.3 2.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+          <p class="field-hint" id="password-hint">Passwörter werden verschlüsselt (Windows DPAPI) und nur lokal gespeichert.</p>
+        </div>
+
+        <div class="field" id="session-field" hidden>
+          <label for="btn-session">Gespeicherte Sitzung</label>
+          <div class="session-row">
+            <span class="field-hint" id="session-status"></span>
+            <button class="btn btn-ghost" id="btn-session" type="button">Aktuelle Anmeldung speichern</button>
+          </div>
+          <p class="field-hint">Im Riot Client mit „Angemeldet bleiben“ einloggen, dann hier speichern. Danach wechselt die App ohne Tippen und ohne Fenster im Vordergrund.</p>
+        </div>
+
+        <p class="form-error" id="account-error" role="alert" hidden></p>
+
+        <div class="sheet-actions">
+          <button class="btn btn-danger-ghost" id="btn-delete" type="button" hidden>Löschen</button>
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" type="button" data-close>Abbrechen</button>
+          <button class="btn btn-primary" id="btn-save" type="submit">Speichern</button>
+        </div>
+
+        <div class="confirm" id="confirm-delete" hidden>
+          <p class="confirm-text">Account <strong id="confirm-name"></strong> wirklich löschen?</p>
+          <div class="sheet-actions">
+            <span class="spacer"></span>
+            <button class="btn btn-ghost" id="btn-delete-cancel" type="button">Abbrechen</button>
+            <button class="btn btn-danger" id="btn-delete-confirm" type="button">Löschen</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- Sheet: Einstellungen -->
+    <div class="sheet" id="sheet-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+      <div class="sheet-backdrop" data-close></div>
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title" id="settings-title">Einstellungen</h2>
+          <button class="icon-btn" type="button" data-close aria-label="Schließen (Esc)">
+            <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m6 6 8 8M14 6l-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label" id="lbl-startup">Mit Windows starten</span>
+            <span class="setting-desc">Läuft unsichtbar im Infobereich.</span>
+          </div>
+          <button class="switch" id="sw-startup" type="button" role="switch" aria-checked="false" aria-labelledby="lbl-startup">
+            <span class="switch-knob"></span>
+          </button>
+        </div>
+
+        <div class="setting-row setting-row-col">
+          <div class="setting-text">
+            <label class="setting-label" for="hotkey">Globaler Hotkey</label>
+            <span class="setting-desc" id="hotkey-desc">Feld fokussieren und Kombination drücken – z. B. Strg+Alt+L.</span>
+          </div>
+          <div class="hotkey-wrap">
+            <input id="hotkey" class="hotkey-input" type="text" readonly aria-describedby="hotkey-desc" value="">
+            <span class="hotkey-state" id="hotkey-state" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <p class="form-error" id="settings-error" role="alert" hidden></p>
+
+        <div class="sheet-actions sheet-actions-settings">
+          <button class="btn btn-danger-ghost" id="btn-quit" type="button">
+            <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 3v7M5.3 6.2a6.5 6.5 0 1 0 9.4 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            Beenden
+          </button>
+          <span class="spacer"></span>
+          <button class="btn btn-primary" type="button" data-close>Fertig</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="tauri-shim.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
