@@ -167,6 +167,7 @@ fn show_window(app: &AppHandle) {
         let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
     }
     app.state::<AppState>().ignore_blur_until.store(now_ms() + 400, Ordering::SeqCst);
+    let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
     let _ = w.emit("shown", ());
@@ -213,30 +214,28 @@ fn process_running(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn kill_riot() {
-    for n in [
-        "LeagueClient.exe", "LeagueClientUx.exe", "LeagueClientUxRender.exe", "League of Legends.exe",
-        "RiotClientServices.exe", "RiotClientUx.exe", "RiotClientUxRender.exe", "RiotClientCrashHandler.exe",
-    ] {
+/// Schließt nur den League-Client (nicht den Riot Client, nicht das Spiel).
+fn close_league_client() {
+    if !process_running("LeagueClient.exe") { return; }
+    // Sauber über den Riot Client schließen – hart beendet blockiert League das Abmelden sekundenlang.
+    let _ = rc_call("DELETE", LEAGUE_LAUNCHER, &serde_json::Value::Null);
+    let gone = || (!process_running("LeagueClient.exe")).then_some(());
+    if wait_for(Duration::from_secs(5), Duration::from_millis(200), gone).is_some() { return; }
+    for n in ["LeagueClient.exe", "LeagueClientUx.exe", "LeagueClientUxRender.exe"] {
         let _ = Command::new("taskkill").args(["/F", "/IM", n]).creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
-    sleep(Duration::from_millis(1200));
 }
 
-/// Löscht die gespeicherte Riot-Sitzung, damit der Login-Bildschirm erscheint.
-fn clear_riot_session() {
-    if let Ok(l) = std::env::var("LOCALAPPDATA") {
-        let _ = fs::remove_file(format!("{l}\\Riot Games\\Riot Client\\Data\\RiotGamesPrivateSettings.yaml"));
-    }
-}
-
-mod input {
-    use windows::Win32::{
-        Foundation::{BOOL, HWND, LPARAM},
-        UI::{
-            Input::KeyboardAndMouse::*,
-            WindowsAndMessaging::*,
+/// Zugriff auf das Login-Formular des Riot Clients über Windows UI Automation.
+/// Felder werden gezielt gesetzt und zurückgelesen – kein Tippen, kein Fensterfokus nötig.
+mod form {
+    use windows::{
+        core::{Interface, BSTR, VARIANT},
+        Win32::{
+            Foundation::{BOOL, HWND, LPARAM},
+            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+            UI::{Accessibility::*, WindowsAndMessaging::*},
         },
     };
 
@@ -253,67 +252,109 @@ mod input {
         BOOL(1)
     }
 
-    pub fn find_riot_window() -> Option<HWND> {
+    fn find_riot_window() -> Option<HWND> {
         let mut found: Option<HWND> = None;
         unsafe { let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found as *mut _ as isize)); }
         found
     }
 
-    pub fn focus(h: HWND) {
-        unsafe {
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
-        }
-    }
-
-    fn key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
-        }
-    }
-    fn send(inputs: &[INPUT]) {
-        unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32); }
-    }
-
-    /// Wartet, bis `h` das Vordergrundfenster ist. Holt es einmal selbst nach vorn,
-    /// danach wird nur noch gewartet (kein Fokus-Klau, wenn der Nutzer woanders arbeitet).
-    pub fn wait_foreground(h: HWND, timeout: std::time::Duration) -> Result<(), String> {
-        let end = std::time::Instant::now() + timeout;
-        let mut asked = false;
-        loop {
-            if unsafe { GetForegroundWindow() } == h { return Ok(()); }
-            if !asked { focus(h); asked = true; }
-            if std::time::Instant::now() > end {
-                return Err("Das Riot-Client-Fenster war nicht im Vordergrund. Es wurde nichts eingegeben.".into());
+    /// Holt das Riot-Fenster nach vorn, damit z. B. ein Captcha oder 2FA sichtbar ist.
+    pub fn focus() {
+        if let Some(h) = find_riot_window() {
+            unsafe {
+                if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+                let _ = SetForegroundWindow(h);
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
 
-    /// Tippt Text als Unicode-Zeichen – aber nur, solange das Riot-Fenster im Vordergrund ist.
-    pub fn type_text(h: HWND, s: &str) -> Result<(), String> {
-        for u in s.encode_utf16() {
-            wait_foreground(h, std::time::Duration::from_secs(30))?;
-            send(&[key(0, u, KEYEVENTF_UNICODE), key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
-            std::thread::sleep(std::time::Duration::from_millis(8));
+    pub struct LoginForm {
+        uia: IUIAutomation,
+        root: IUIAutomationElement,
+        username: IUIAutomationElement,
+        password: IUIAutomationElement,
+    }
+
+    fn by_id(uia: &IUIAutomation, root: &IUIAutomationElement, id: &str) -> Option<IUIAutomationElement> {
+        unsafe {
+            let c = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from(id))).ok()?;
+            root.FindFirst(TreeScope_Descendants, &c).ok()
         }
-        Ok(())
     }
-    pub fn press(h: HWND, vk: VIRTUAL_KEY) -> Result<(), String> {
-        wait_foreground(h, std::time::Duration::from_secs(30))?;
-        send(&[key(vk.0, 0, KEYBD_EVENT_FLAGS(0)), key(vk.0, 0, KEYEVENTF_KEYUP)]);
-        Ok(())
+    fn value_pattern(e: &IUIAutomationElement) -> Option<IUIAutomationValuePattern> {
+        unsafe { e.GetCurrentPattern(UIA_ValuePatternId).ok()?.cast().ok() }
     }
-    pub const TAB: VIRTUAL_KEY = VK_TAB;
-    pub const ENTER: VIRTUAL_KEY = VK_RETURN;
+    fn value(e: &IUIAutomationElement) -> Option<String> {
+        unsafe { value_pattern(e)?.CurrentValue().ok().map(|v| v.to_string()) }
+    }
+    fn set(e: &IUIAutomationElement, v: &str) -> bool {
+        value_pattern(e).is_some_and(|p| unsafe { p.SetValue(&BSTR::from(v)).is_ok() })
+    }
+
+    /// Some, sobald beide Eingabefelder wirklich gerendert sind.
+    pub fn find() -> Option<LoginForm> {
+        let h = find_riot_window()?;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let root = uia.ElementFromHandle(h).ok()?;
+            let username = by_id(&uia, &root, "username")?;
+            let password = by_id(&uia, &root, "password")?;
+            Some(LoginForm { uia, root, username, password })
+        }
+    }
+
+    impl LoginForm {
+        pub fn fill(&self, user: &str, pw: &str) -> bool { set(&self.username, user) && set(&self.password, pw) }
+
+        /// Stehen die Daten noch im Formular? (Das Passwort liefert Windows nur maskiert → Länge.)
+        pub fn is_filled(&self, user: &str, pw: &str) -> bool {
+            value(&self.username).as_deref() == Some(user)
+                && value(&self.password).is_some_and(|v| v.encode_utf16().count() == pw.encode_utf16().count())
+        }
+
+        pub fn is_empty(&self) -> bool { value(&self.username).is_some_and(|v| v.is_empty()) }
+
+        /// Drückt den Anmelde-Knopf: der erste Knopf nach „Angemeldet bleiben“.
+        /// Er ist nur aktiv, wenn das Formular die Daten übernommen hat.
+        pub fn submit(&self) -> bool {
+            self.try_submit().unwrap_or(false)
+        }
+        fn try_submit(&self) -> Option<bool> {
+            unsafe {
+                let all = self.root.FindAll(TreeScope_Descendants, &self.uia.CreateTrueCondition().ok()?).ok()?;
+                let mut after = false;
+                for i in 0..all.Length().ok()? {
+                    let Ok(e) = all.GetElement(i) else { continue };
+                    if after && e.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId) {
+                        if !e.CurrentIsEnabled().ok()?.as_bool() { return Some(false); }
+                        let p: IUIAutomationInvokePattern = e.GetCurrentPattern(UIA_InvokePatternId).ok()?.cast().ok()?;
+                        return Some(p.Invoke().is_ok());
+                    }
+                    if e.CurrentAutomationId().is_ok_and(|id| id.to_string() == "remember-me") { after = true; }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Protokoll zur Fehlersuche (`switch.log` im Datenordner). Niemals Zugangsdaten hineinschreiben.
+fn log(app: &AppHandle, msg: &str) {
+    use std::io::Write;
+    let p = data_dir(app).join("switch.log");
+    if fs::metadata(&p).is_ok_and(|m| m.len() > 200_000) { let _ = fs::remove_file(&p); }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} {msg}", now_ms());
+    }
 }
 
 fn emit_status(app: &AppHandle, state: &'static str, step: &str, message: Option<String>) {
+    log(app, &format!("[{state}] {step} {}", message.as_deref().unwrap_or_default()));
     let _ = app.emit("status", Status { state, step: step.to_string(), message });
 }
 
-// ---------- Login über die lokale Riot-Client-API (kein Fenster/Fokus nötig) ----------
+// ---------- Lokale Riot-Client-API ----------
 fn riot_lockfile() -> Option<(u16, String)> {
     let l = std::env::var("LOCALAPPDATA").ok()?;
     let s = fs::read_to_string(format!("{l}\\Riot Games\\Riot Client\\Config\\lockfile")).ok()?;
@@ -327,7 +368,7 @@ fn curl_quote(s: &str) -> String {
 }
 
 /// Lokaler HTTPS-Aufruf per curl.exe (liegt in Windows 10/11). Zugangsdaten gehen über stdin,
-/// nie über die Kommandozeile.
+/// nie über die Kommandozeile. HTTP-Code 0 = nicht erreichbar.
 fn riot_api(port: u16, pw: &str, method: &str, path: &str, body: &serde_json::Value) -> Option<(u16, String)> {
     use std::io::Write;
     let mut cfg = format!(
@@ -340,7 +381,7 @@ fn riot_api(port: u16, pw: &str, method: &str, path: &str, body: &serde_json::Va
         cfg.push_str(&format!("data = {}\n", curl_quote(&body.to_string())));
     }
     let mut ch = Command::new("curl.exe")
-        .args(["-s", "-k", "-m", "10", "-w", "\n%{http_code}", "-K", "-"])
+        .args(["-s", "-k", "-m", "5", "-w", "\n%{http_code}", "-K", "-"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().ok()?;
@@ -351,30 +392,89 @@ fn riot_api(port: u16, pw: &str, method: &str, path: &str, body: &serde_json::Va
     Some((c.trim().parse().ok()?, b.to_string()))
 }
 
-/// Ok(true) = angemeldet, Ok(false) = API nicht erreichbar/unbekannt (→ Fallback), Err = abgelehnt.
-#[allow(dead_code)] // Endpunkt existiert im aktuellen Riot Client nicht mehr
-fn login_via_api(username: &str, password: &str) -> Result<bool, String> {
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let ok = |r: &Option<(u16, String)>| matches!(r, Some((200..=299, _)));
-    while Instant::now() < deadline {
-        if let Some((port, pw)) = riot_lockfile() {
-            let init = serde_json::json!({"clientId": "riot-client", "trustLevels": ["always_trusted"]});
-            if ok(&riot_api(port, &pw, "POST", "/rso-auth/v2/authorizations", &init)) {
-                let body = serde_json::json!({"username": username, "password": password, "persistLogin": false, "type": "auth"});
-                let r = riot_api(port, &pw, "PUT", "/rso-auth/v2/authorizations/riot-identity", &body);
-                if let Some((200..=299, b)) = &r {
-                    if b.contains("auth_failure") || b.contains("\"error\":\"") {
-                        return Err("Anmeldung abgelehnt – Benutzername oder Passwort falsch?".into());
-                    }
-                    return Ok(true);
-                }
-            }
-            let body = serde_json::json!({"username": username, "password": password, "persistLogin": false});
-            if ok(&riot_api(port, &pw, "PUT", "/rso-auth/v1/session/credentials", &body)) { return Ok(true); }
+/// Aufruf gegen den gerade laufenden Riot Client (Port/Passwort jedes Mal frisch aus dem Lockfile).
+fn rc_call(method: &str, path: &str, body: &serde_json::Value) -> Option<(u16, serde_json::Value)> {
+    let (port, pw) = riot_lockfile()?;
+    let (code, text) = riot_api(port, &pw, method, path, body)?;
+    if code == 0 { return None; }
+    Some((code, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)))
+}
+fn rc_get(path: &str) -> Option<(u16, serde_json::Value)> { rc_call("GET", path, &serde_json::Value::Null) }
+
+const LEAGUE_LAUNCHER: &str = "/product-launcher/v1/products/league_of_legends/patchlines/live";
+const PSL_SESSION: &str = "/player-session-lifecycle/v1/session";
+
+/// Riot Client läuft (auch im Hintergrundmodus ohne Fenster).
+fn rc_alive() -> bool { rc_get("/riotclient/app-name").is_some() }
+
+/// Riot Client läuft im vollen Modus – nur dann sind die Login-Plugins geladen.
+fn rc_full() -> bool {
+    matches!(rc_get("/rso-auth/configuration/v3/ready-state"), Some((200, v)) if v["ready"] == true)
+}
+
+#[derive(Debug)]
+enum Auth {
+    LoggedIn(String),
+    LoginForm,
+    Multifactor,
+    Busy,
+}
+
+fn auth_state() -> Auth {
+    let state = match rc_get(PSL_SESSION) {
+        Some((200, v)) => v["loginState"].as_str().unwrap_or_default().to_string(),
+        _ => String::new(),
+    };
+    match state.as_str() {
+        "PendingAuthentication" | "PendingSignInStrategy" | "PendingLoginStrategy" | "ReauthenticationRequired" => {
+            return Auth::LoginForm
         }
-        sleep(Duration::from_millis(1000));
+        "PendingMultifactor" => return Auth::Multifactor,
+        _ => {}
     }
-    Ok(false)
+    if let Some((200, v)) = rc_get("/riot-client-auth/v1/userinfo") {
+        if let Some(u) = v["preferred_username"].as_str().filter(|u| !u.is_empty()) {
+            return Auth::LoggedIn(u.to_string());
+        }
+    }
+    if state.is_empty() && matches!(rc_get("/rso-auth/v1/session"), Some((200, v)) if v["type"] == "needs_credentials") {
+        return Auth::LoginForm;
+    }
+    Auth::Busy
+}
+
+fn same_user(a: &str, b: &str) -> bool { a.trim().eq_ignore_ascii_case(b.trim()) }
+
+/// Meldet ab, ohne den Riot Client zu beenden. Mehrere Wege, falls einer nicht greift.
+fn logout(attempt: u32) {
+    let path = match attempt {
+        0 => PSL_SESSION,
+        1 => "/rso-auth/v1/session",
+        _ => "/rso-auth/v1/authorization",
+    };
+    let _ = rc_call("DELETE", path, &serde_json::Value::Null);
+}
+
+fn login_error() -> Option<String> {
+    let (_, v) = rc_get("/rso-authenticator/v1/authentication")?;
+    v["error"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+}
+
+fn login_error_text(e: &str) -> String {
+    match e {
+        "auth_failure" => "Anmeldung abgelehnt – Benutzername oder Passwort falsch.".into(),
+        "rate_limited" => "Zu viele Anmeldeversuche – bitte kurz warten und erneut versuchen.".into(),
+        _ => format!("Anmeldung fehlgeschlagen ({e})."),
+    }
+}
+
+fn wait_for<T>(timeout: Duration, every: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let end = Instant::now() + timeout;
+    loop {
+        if let Some(v) = f() { return Some(v); }
+        if Instant::now() > end { return None; }
+        sleep(every);
+    }
 }
 
 // ---------- Gespeicherte Sitzungen (lokal, DPAPI-verschlüsselt) ----------
@@ -388,8 +488,8 @@ fn session_path(app: &AppHandle, id: &str) -> PathBuf {
 }
 
 fn store_session(app: &AppHandle, id: &str) -> Result<(), String> {
-    let (port, pw) = riot_lockfile().ok_or("Der Riot Client läuft nicht. Bitte zuerst im Riot Client anmelden.")?;
-    if !matches!(riot_api(port, &pw, "GET", "/rso-auth/v1/authorization", &serde_json::Value::Null), Some((200..=299, _))) {
+    if !rc_alive() { return Err("Der Riot Client läuft nicht. Bitte zuerst im Riot Client anmelden.".into()); }
+    if !matches!(rc_get("/rso-auth/v1/authorization"), Some((200..=299, _))) {
         return Err("Im Riot Client ist niemand angemeldet. Bitte mit „Angemeldet bleiben“ einloggen.".into());
     }
     let f = riot_settings_file().ok_or("LOCALAPPDATA nicht gefunden.")?;
@@ -411,28 +511,17 @@ fn write_riot_session(blob: &[u8]) -> Result<(), String> {
     fs::write(f, blob).map_err(|e| e.to_string())
 }
 
-fn launch_riot(rc: &PathBuf) -> Result<(), String> {
+/// Startet den Riot Client bzw. reicht die Argumente an die laufende Instanz weiter
+/// (holt ihn dabei aus dem Hintergrundmodus).
+fn start_riot(rc: &PathBuf, league: bool) -> Result<(), String> {
+    let args: &[&str] = if league { &["--launch-product=league_of_legends", "--launch-patchline=live"] } else { &[] };
     Command::new(rc)
-        .args(["--launch-product=league_of_legends", "--launch-patchline=live"])
+        .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-/// Wartet, bis der Riot Client eine gültige Anmeldung meldet.
-fn wait_logged_in(timeout: Duration) -> bool {
-    let end = Instant::now() + timeout;
-    while Instant::now() < end {
-        if let Some((port, pw)) = riot_lockfile() {
-            if matches!(riot_api(port, &pw, "GET", "/rso-auth/v1/authorization", &serde_json::Value::Null), Some((200..=299, _))) {
-                return true;
-            }
-        }
-        sleep(Duration::from_millis(1000));
-    }
-    false
 }
 
 fn do_switch(app: &AppHandle, id: &str) -> Result<(), String> {
@@ -446,79 +535,150 @@ fn do_switch(app: &AppHandle, id: &str) -> Result<(), String> {
         return Err("Du bist gerade in einem Spiel – bitte erst das Spiel beenden.".into());
     }
 
-    // Weg 1: gespeicherte Sitzung einspielen (kein Tippen, kein Fenster im Vordergrund nötig)
-    let mut launched = false;
-    if let Some(blob) = load_session(app, id) {
-        emit_status(app, "working", "Gespeicherte Sitzung wird geladen…", None);
-        kill_riot();
-        if write_riot_session(&blob).is_ok() {
-            launch_riot(&rc)?;
-            launched = true;
-            emit_status(app, "working", "Anmeldung läuft…", None);
-            if wait_logged_in(Duration::from_secs(40)) {
-                sleep(Duration::from_secs(4));
-                let _ = store_session(app, id); // frische Tokens übernehmen
-                accounts[idx].last_used = Some(now_ms());
-                save_accounts(app, &accounts)?;
-                return Ok(());
+    // 1. Riot Client bereitstellen – ein laufender Client wird nie beendet.
+    if !rc_alive() {
+        emit_status(app, "working", "Riot Client wird gestartet…", None);
+        // Kaltstart: gespeicherte Sitzung vorher einspielen, dann ist kein Tippen nötig.
+        if let Some(blob) = load_session(app, id) { let _ = write_riot_session(&blob); }
+        start_riot(&rc, false)?;
+    } else if !rc_full() {
+        emit_status(app, "working", "Riot Client wird geöffnet…", None);
+        start_riot(&rc, false)?;
+    }
+    wait_for(Duration::from_secs(120), Duration::from_millis(400), || rc_full().then_some(()))
+        .ok_or("Der Riot Client hat nicht rechtzeitig reagiert.")?;
+
+    // 2. Anmeldestatus: richtiger Account → fertig, anderer Account → nur abmelden.
+    emit_status(app, "working", "Anmeldestatus wird geprüft…", None);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut logout_attempts = 0;
+    let mut last_logout: Option<Instant> = None;
+    loop {
+        match auth_state() {
+            Auth::LoggedIn(u) if same_user(&u, &username) => return finish_switch(app, &rc, &mut accounts, idx),
+            Auth::LoggedIn(_) | Auth::Multifactor => {
+                if last_logout.map_or(true, |t| t.elapsed() > Duration::from_secs(6)) {
+                    if logout_attempts >= 3 {
+                        return Err("Abmelden im Riot Client hat nicht geklappt. Bitte manuell abmelden.".into());
+                    }
+                    emit_status(app, "working", "Abmelden…", None);
+                    close_league_client();
+                    logout(logout_attempts);
+                    logout_attempts += 1;
+                    last_logout = Some(Instant::now());
+                }
             }
-            emit_status(app, "working", "Sitzung abgelaufen – melde per Eingabe an…", None);
+            Auth::LoginForm => break,
+            Auth::Busy => {}
         }
-    }
-
-    // Weg 2: Riot Client läuft schon → nur League-Client schließen und abmelden
-    let mut soft = false;
-    if launched {
-        // Riot Client wurde bereits gestartet (Sitzung abgelaufen) → direkt zur Eingabe
-    } else if let Some((port, pw)) = riot_lockfile() {
-        emit_status(app, "working", "Abmelden…", None);
-        for n in ["LeagueClient.exe", "LeagueClientUx.exe", "LeagueClientUxRender.exe"] {
-            let _ = Command::new("taskkill").args(["/F", "/IM", n]).creation_flags(CREATE_NO_WINDOW)
-                .stdout(Stdio::null()).stderr(Stdio::null()).status();
-        }
-        sleep(Duration::from_millis(800));
-        soft = matches!(
-            riot_api(port, &pw, "DELETE", "/rso-auth/v1/session", &serde_json::json!({})),
-            Some((200..=299, _))
-        );
-        if soft { sleep(Duration::from_millis(800)); }
-    }
-
-    if !launched {
-        if !soft {
-            emit_status(app, "working", "Riot-Prozesse werden beendet…", None);
-            kill_riot();
-            clear_riot_session();
-        }
-        emit_status(app, "working", if soft { "League wird gestartet…" } else { "Riot Client wird gestartet…" }, None);
-        launch_riot(&rc)?;
-    }
-
-    // Eingabe im Login-Fenster (nur solange es im Vordergrund ist)
-    emit_status(app, "working", "Anmeldung wird eingegeben…", None);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let hwnd = loop {
-        if let Some(h) = input::find_riot_window() { break h; }
         if Instant::now() > deadline {
-            return Err("Das Riot-Client-Fenster wurde nicht rechtzeitig gefunden.".into());
+            return Err("Der Riot Client hat den Login-Bildschirm nicht angezeigt. Bitte erneut versuchen.".into());
         }
-        sleep(Duration::from_millis(500));
-    };
-    sleep(Duration::from_millis(3500)); // Login-Formular laden lassen
-    emit_status(app, "working", "Warte auf Riot-Fenster im Vordergrund…", None);
-    input::wait_foreground(hwnd, Duration::from_secs(60))?;
-    sleep(Duration::from_millis(400));
-    input::type_text(hwnd, &username)?;
-    sleep(Duration::from_millis(150));
-    input::press(hwnd, input::TAB)?;
-    sleep(Duration::from_millis(150));
-    input::type_text(hwnd, &password)?;
-    sleep(Duration::from_millis(200));
-    input::press(hwnd, input::ENTER)?;
+        sleep(Duration::from_millis(300));
+    }
 
-    accounts[idx].last_used = Some(now_ms());
-    save_accounts(app, &accounts)?;
+    // 3. Zugangsdaten eintragen. Der Client meldet „bereit“, bevor sein Fenster das Formular
+    //    zeigt – daher auf die echten Felder warten und nach dem Füllen zurücklesen.
+    emit_status(app, "working", "Warte auf das Login-Formular…", None);
+    let _ = rc_call("POST", "/riot-client-lifecycle/v1/show", &serde_json::Value::Null);
+    let error_before = login_error();
+    submit_login(app, &username, &password)?;
+    form::focus();
+
+    // 4. Warten, bis der Riot Client die Anmeldung bestätigt.
+    emit_status(app, "working", "Anmeldung läuft…", None);
+    let mut sent = Instant::now();
+    let deadline = sent + Duration::from_secs(180);
+    let mut hint_shown = false;
+    let mut resubmitted = false;
+    loop {
+        match auth_state() {
+            Auth::LoggedIn(u) if same_user(&u, &username) => break,
+            Auth::LoggedIn(u) => return Err(format!("Angemeldet als „{u}“ statt „{username}“.")),
+            Auth::Multifactor if !hint_shown => {
+                emit_status(app, "working", "Bitte den 2FA-Code im Riot Client eingeben…", None);
+                hint_shown = true;
+            }
+            Auth::LoginForm if sent.elapsed() > Duration::from_secs(2) => {
+                // Ein unveränderter Fehler kann noch vom vorigen Versuch stammen → erst später werten.
+                let settled = sent.elapsed() > Duration::from_secs(8);
+                if let Some(e) = login_error().filter(|e| settled || Some(e) != error_before.as_ref()) {
+                    return Err(login_error_text(&e));
+                }
+                // Formular wurde neu geladen und ist leer → einmal erneut eintragen.
+                if !resubmitted && form::find().is_some_and(|f| f.is_empty()) {
+                    log(app, "Formular war nach dem Absenden leer, zweiter Versuch");
+                    resubmitted = true;
+                    submit_login(app, &username, &password)?;
+                    sent = Instant::now();
+                } else if !hint_shown && sent.elapsed() > Duration::from_secs(10) {
+                    emit_status(app, "working", "Bitte die Anmeldung im Riot Client abschließen…", None);
+                    hint_shown = true;
+                }
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err("Die Anmeldung wurde nicht abgeschlossen.".into());
+        }
+        sleep(Duration::from_millis(400));
+    }
+    finish_switch(app, &rc, &mut accounts, idx)
+}
+
+/// Startet League über den Launcher des Riot Clients. Die Startargumente allein öffnen bei
+/// laufendem Client nur die League-Seite. Direkt nach dem Login ist der Launcher kurz nicht bereit.
+fn launch_league(app: &AppHandle) -> bool {
+    if process_running("LeagueClient.exe") { return false; } // läuft schon → nur nach vorn holen
+    let start = Instant::now();
+    let ok = wait_for(Duration::from_secs(30), Duration::from_millis(500), || {
+        if !matches!(rc_get(&format!("{LEAGUE_LAUNCHER}/eligibility")), Some((200, v)) if v == true) { return None; }
+        let r = rc_call("POST", LEAGUE_LAUNCHER, &serde_json::json!({}));
+        match r {
+            // 423 = „already_launched“: der vorige Aufruf hat gegriffen, nur zu spät geantwortet
+            Some((200..=299 | 423, _)) => Some(()),
+            Some((code, v)) => { log(app, &format!("League-Start: HTTP {code} {}", v["message"])); None }
+            None => None,
+        }
+    })
+    .is_some();
+    log(app, &format!("League-Start ok={ok} nach {} ms", start.elapsed().as_millis()));
+    ok
+}
+
+/// Füllt das Login-Formular und schickt es erst ab, wenn die Daten nachweislich drinstehen.
+fn submit_login(app: &AppHandle, username: &str, password: &str) -> Result<(), String> {
+    let start = Instant::now();
+    let mut filled = false;
+    wait_for(Duration::from_secs(60), Duration::from_millis(250), || {
+        let f = form::find()?;
+        if !filled {
+            filled = true;
+            log(app, &format!("Formular da nach {} ms", start.elapsed().as_millis()));
+            emit_status(app, "working", "Anmeldung wird eingegeben…", None);
+        }
+        if !f.fill(username, password) { return None; }
+        sleep(Duration::from_millis(350)); // übersteht die Eingabe ein Neuladen des Formulars?
+        if !f.is_filled(username, password) { log(app, "Eingabe nicht übernommen, neuer Versuch"); return None; }
+        if !f.submit() { log(app, "Anmelde-Knopf nicht bereit, neuer Versuch"); return None; }
+        Some(())
+    })
+    .ok_or("Das Login-Formular im Riot Client konnte nicht ausgefüllt werden.")?;
+    log(app, &format!("Abgeschickt nach {} ms", start.elapsed().as_millis()));
     Ok(())
+}
+
+/// Angemeldet: League starten (bzw. nach vorn holen) und Sitzung/Zeitstempel aktualisieren.
+fn finish_switch(app: &AppHandle, rc: &PathBuf, accounts: &mut [Account], idx: usize) -> Result<(), String> {
+    emit_status(app, "working", "League wird gestartet…", None);
+    if !launch_league(app) { start_riot(rc, true)?; }
+    let id = accounts[idx].id.clone();
+    let persisted = matches!(rc_get(PSL_SESSION), Some((200, v)) if v["config"]["persistLogin"] == true);
+    if persisted && session_path(app, &id).exists() {
+        let _ = store_session(app, &id); // frische Tokens übernehmen
+    }
+    accounts[idx].last_used = Some(now_ms());
+    save_accounts(app, accounts)
 }
 
 // ---------- Commands ----------

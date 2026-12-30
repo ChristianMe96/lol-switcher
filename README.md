@@ -5,8 +5,12 @@ Startet minimiert im Tray; öffnen per Tray-Klick oder `Strg+Alt+L`.
 
 ## Funktionsweise
 - Accounts liegen lokal in `%APPDATA%\de.local.lolswitcher\accounts.json`; Passwörter und Sitzungen sind per Windows DPAPI verschlüsselt. Kein Netzwerkzugriff.
-- Wechsel, Weg 1: gespeicherte Sitzung (`RiotGamesPrivateSettings.yaml`) einspielen – kein Tippen, kein Fokus nötig.
-- Wechsel, Weg 2 (Fallback): Riot Client starten und Zugangsdaten per SendInput tippen – nur solange das Riot-Fenster im Vordergrund ist.
+- Ablauf beim Wechsel (Status über die lokale Riot-Client-API, Lockfile in `%LOCALAPPDATA%\Riot Games\Riot Client\Config`):
+  1. Riot Client läuft nicht → starten; liegt eine gespeicherte Sitzung (`RiotGamesPrivateSettings.yaml`) vor, wird sie vorher eingespielt. Läuft er nur im Hintergrundmodus → in den vollen Modus holen. Ein laufender Riot Client wird nie beendet.
+  2. Richtiger Account schon angemeldet → nur League starten. Anderer Account → League-Client über den Riot-Launcher schließen und abmelden (`DELETE /player-session-lifecycle/v1/session`, Fallbacks über `rso-auth`).
+  3. Warten, bis das Formular wirklich gerendert ist (der Client meldet sich bis zu mehrere Sekunden vorher bereit). Felder `username`/`password` über Windows UI Automation setzen, zurücklesen und erst dann absenden – ohne Tippen und ohne Fensterfokus.
+  4. Warten, bis der richtige Account angemeldet ist (2FA-Hinweis, Fehler wie falsches Passwort werden erkannt), dann League über `/product-launcher` starten (die Startargumente allein öffnen bei laufendem Client nur die League-Seite).
+- Protokoll zur Fehlersuche (ohne Zugangsdaten): `%APPDATA%\de.local.lolswitcher\switch.log`.
 - Läuft ein Spiel (`League of Legends.exe`), wird abgebrochen.
 
 ## Bauen (Windows)
@@ -21,6 +25,7 @@ cargo build --release
 ```
 
 ## Status / offene Punkte
-- Login-Ablauf mit echten Accounts noch nicht getestet; vor allem das Speichern/Einspielen der Sitzungsdatei.
-- Die Riot-Client-API hat keinen Endpunkt mehr für Login per Benutzername/Passwort (geprüft über `/swagger/v3/openapi.json` des laufenden Clients); `login_via_api` in `src-tauri/src/main.rs` ist toter Code und kann weg.
+- Mit echten Accounts getestet (30.12.2026): Kaltstart, Hintergrundmodus, minimiertes Fenster, Wechsel mit offenem League. Nicht getestet: falsches Passwort, 2FA, Captcha, Speichern/Einspielen der Sitzungsdatei.
+- Login per API (`/rso-authenticator/v1/authentication/riot-identity/complete`) verlangt ein Captcha-Token und wird deshalb bewusst nicht genutzt; eingeloggt wird immer über das echte Riot-Login-Fenster.
+- Nach einem Abmelden per API sind gespeicherte Sitzungen des abgemeldeten Accounts serverseitig ungültig; sie helfen also vor allem beim Kaltstart.
 - Mac/Linux: nicht implementiert (Login-Teil ist Windows-spezifisch).
